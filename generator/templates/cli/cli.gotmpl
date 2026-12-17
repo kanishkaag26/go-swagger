@@ -5,16 +5,21 @@
 package {{ toPackageName .GenOpts.CliPackage }}
 
 import (
+  "bytes"
+  "encoding/json"
   "fmt"
+  "io"
   "log"
   "os"
   "path"
   "path/filepath"
+  "strings"
 
   httptransport "github.com/go-openapi/runtime/client"
   "github.com/go-openapi/strfmt"
   "github.com/spf13/cobra"
   "github.com/spf13/viper"
+  yaml "go.yaml.in/yaml/v3"
   {{ imports .DefaultImports }}
   {{ imports .Imports }}
 )
@@ -41,12 +46,119 @@ func logDebugf(format string, v ...any) {
   log.Printf(format, v...)
 }
 
+// supported output formats
+const (
+  outputJSON = "json"
+  outputYAML = "yaml"
+)
+
+// getOutputFormat returns the validated output format requested by the user
+func getOutputFormat() (string, error) {
+  format := strings.ToLower(strings.TrimSpace(viper.GetString("output")))
+  switch format {
+  case "":
+    return outputJSON, nil
+  case outputJSON, outputYAML:
+    return format, nil
+  default:
+    return "", fmt.Errorf("unsupported output format %q: supported formats are %q or %q", format, outputJSON, outputYAML)
+  }
+}
+
+// marshalOutput renders a response payload in the output format requested by the user.
+//
+// The payload is always serialized as JSON first, so that the output honors the JSON names of the fields.
+func marshalOutput(payload any) ([]byte, error) {
+  data, err := json.Marshal(payload)
+  if err != nil {
+    return nil, err
+  }
+
+  format, err := getOutputFormat()
+  if err != nil {
+    return nil, err
+  }
+  if format != outputYAML {
+    return data, nil
+  }
+
+  return jsonToYAML(data)
+}
+
+// jsonToYAML converts a JSON document to YAML, keeping the order of the keys.
+//
+// YAML is a superset of JSON: the JSON document is decoded as a YAML node tree,
+// then the flow style and the quotes are dropped.
+func jsonToYAML(data []byte) ([]byte, error) {
+  var doc yaml.Node
+  if err := yaml.Unmarshal(data, &doc); err != nil {
+    return nil, err
+  }
+  resetYAMLStyle(&doc)
+
+  var buf bytes.Buffer
+  enc := yaml.NewEncoder(&buf)
+  enc.SetIndent(2)
+  if err := enc.Encode(&doc); err != nil {
+    return nil, err
+  }
+  if err := enc.Close(); err != nil {
+    return nil, err
+  }
+
+  return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// yamlConsumer decodes a YAML payload using the JSON names of the fields.
+func yamlConsumer() runtime.Consumer {
+  return runtime.ConsumerFunc(func(r io.Reader, v any) error {
+    var doc any
+    if err := yaml.NewDecoder(r).Decode(&doc); err != nil {
+      return err
+    }
+    data, err := json.Marshal(doc)
+    if err != nil {
+      return err
+    }
+
+    return json.Unmarshal(data, v)
+  })
+}
+
+// yamlProducer encodes a payload as YAML using the JSON names of the fields.
+func yamlProducer() runtime.Producer {
+  return runtime.ProducerFunc(func(w io.Writer, v any) error {
+    data, err := json.Marshal(v)
+    if err != nil {
+      return err
+    }
+    out, err := jsonToYAML(data)
+    if err != nil {
+      return err
+    }
+    _, err = w.Write(append(out, '\n'))
+
+    return err
+  })
+}
+
+func resetYAMLStyle(node *yaml.Node) {
+  node.Style = 0
+  for _, child := range node.Content {
+    resetYAMLStyle(child)
+  }
+}
+
 {{/*TODO: make this a swagger cli option*/}}
 // depth of recursion to construct model flags
 var maxDepth int = 5
 
 // makeClient constructs a client object
 func makeClient(cmd *cobra.Command, _ []string) (*client.{{ pascalize .Name }}, error) {
+  if _, err := getOutputFormat(); err != nil {
+    return nil, err
+  }
+
   hostname := viper.GetString("hostname")
   viper.SetDefault("base_path", client.DefaultBasePath)
   basePath := viper.GetString("base_path")
@@ -56,11 +168,14 @@ func makeClient(cmd *cobra.Command, _ []string) (*client.{{ pascalize .Name }}, 
   r.SetDebug(debug)
 
   {{- /* user might define custom mediatype xxx/json and there is no registered ones to handle. */}}
+  {{- /* the client transport produces the request payloads (the media types consumed by the API) and consumes the responses (the media types produced by the API). */}}
   // set custom producer and consumer to use the default ones
   {{ range .Consumes }}
     {{ range .AllSerializers }}
       {{- if stringContains .MediaType "json" }}
-  r.Consumers[{{ printf "%q" .MediaType }}] = runtime.JSONConsumer()
+  r.Producers[{{ printf "%q" .MediaType }}] = runtime.JSONProducer()
+      {{- else if stringContains .Implementation "yamlpc." }}
+  r.Producers[{{ printf "%q" .MediaType }}] = yamlProducer()
       {{- else }}
   // warning: consumes {{ escapeDoubleQuoted .MediaType }} is not supported by go-swagger cli yet
       {{- end }}
@@ -69,7 +184,9 @@ func makeClient(cmd *cobra.Command, _ []string) (*client.{{ pascalize .Name }}, 
   {{ range .Produces }}
     {{- range .AllSerializers }}
       {{- if stringContains .MediaType "json" }}
-  r.Producers[{{ printf "%q" .MediaType }}] = runtime.JSONProducer()
+  r.Consumers[{{ printf "%q" .MediaType }}] = runtime.JSONConsumer()
+      {{- else if stringContains .Implementation "yamlpc." }}
+  r.Consumers[{{ printf "%q" .MediaType }}] = yamlConsumer()
       {{- else }}
   // warning: produces {{ escapeDoubleQuoted .MediaType }} is not supported by go-swagger cli yet
       {{- end }}
@@ -120,6 +237,11 @@ func MakeRootCmd() (*cobra.Command, error) {
   rootCmd.PersistentFlags().StringVar(&configFile, "config", "", "config file path")
   // configure dry run flag
   rootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "do not send the request to server")
+  // configure output format
+  rootCmd.PersistentFlags().StringP("output", "o", outputJSON, fmt.Sprintf("output format, supported are %q or %q", outputJSON, outputYAML))
+  if err := viper.BindPFlag("output", rootCmd.PersistentFlags().Lookup("output")) ; err != nil {
+    return nil, err
+  }
 
   // register security flags
   {{- if .SecurityDefinitions }}

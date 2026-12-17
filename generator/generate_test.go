@@ -71,6 +71,7 @@ func generateClientFixtures() map[string]generateFixture {
 		"conflict_name_client_issue_2730": fixtureClientNameConflict2730(),
 		"type conversions":                fixtureClientTypeConversions(),
 		"cli_enum_completion":             fixtureCliEnumCompletion(),
+		"cli_output_format_2854":          fixtureCliOutputFormat2854(),
 	}
 }
 
@@ -98,6 +99,36 @@ func fixtureCliEnumCompletion() generateFixture {
 				t.Run("should tidy go mod", gentest.GoModTidy(target))
 				t.Run("should complete enum flags",
 					gentest.GoExecInDir(cliTarget, "test", "."),
+				)
+			}
+		},
+	}
+}
+
+// fixtureCliOutputFormat2854 runs a generated CLI with the --output flag, against a server that
+// produces JSON or YAML.
+func fixtureCliOutputFormat2854() generateFixture {
+	return generateFixture{
+		spec: "../testdata/bugs/2854/fixture-2854.yaml",
+		prepare: func(t *testing.T, spec, target string) *GenOpts {
+			t.Helper()
+
+			return NewGenOpts(ForCli(), WithSpec(spec), WithTarget(target))
+		},
+		verify: func(target string) func(*testing.T) {
+			return func(t *testing.T) {
+				input, err := os.ReadFile("../testdata/bugs/2854/cli_output_test.go")
+				require.NoError(t, err)
+				cliTarget := filepath.Join(target, defaultCliTarget)
+				require.NoError(t, os.WriteFile( //nolint:gosec // G703 false positive: target is a test temp directory
+					filepath.Join(cliTarget, "cli_output_test.go"),
+					removeBuildTags(input),
+					0o600,
+				))
+
+				t.Run("should tidy go mod", gentest.GoModTidy(target))
+				t.Run("should honor the output format",
+					gentest.GoExecInDir(cliTarget, "test", "-v", "."),
 				)
 			}
 		},
