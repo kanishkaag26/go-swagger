@@ -63,6 +63,43 @@ The discriminator must be listed in `required`, or `swagger generate` rejects th
 `integer` discriminator passes the spec check, but the generated code does not compile. Its valid values are the
 subtype names. The generator ignores `enum`, `maxLength` and any other validation on it.
 
+## Compose a base type with allOf
+
+A discriminator can sit on a schema that gathers its properties with `allOf`. When every `allOf` member is an object,
+or a `$ref` to one, the generator merges those properties onto the base type. The result is the same interface,
+accessors, and subtype methods as a discriminator declared with properties of its own.
+
+```yaml
+definitions:
+  Base:
+    type: object
+    properties:
+      id:
+        type: string
+  ParentType:
+    discriminator: type
+    required: [type]
+    allOf:
+      - $ref: '#/definitions/Base'
+      - type: object
+        properties:
+          parentProp:
+            type: string
+          type:
+            type: string
+  ChildType:
+    allOf:
+      - $ref: '#/definitions/ParentType'
+      - type: object
+        properties:
+          childProp:
+            type: string
+```
+
+`ParentType` becomes an interface with `ID()`, `ParentProp()`, and `Type()`. `ChildType` implements that interface and
+keeps the inherited fields. Each `allOf` member must stay an object: an array, a primitive, or another discriminator
+is left composed and does not produce a working Go model.
+
 ## Change the discriminator value: `x-class`
 
 <!-- example: models/polymorphism/x-class -->

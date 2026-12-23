@@ -253,6 +253,17 @@ func makeGenDefinitionHierarchy(name, pkg, container string, schema spec.Schema,
 	resolver := newTypeResolver("", specDoc, opts).withDefinitionPackage(modelPkg)
 	resolver.ModelName = name
 
+	// A discriminator rendered as an interface cannot embed the structs produced by allOf
+	// members. Merge plain object members onto the discriminator so the existing base-type
+	// templates can emit accessors (go-swagger/go-swagger#2413).
+	if schema.Discriminator != "" && len(schema.AllOf) > 0 {
+		flattened, flattenErr := flattenDiscriminatorAllOf(schema, specDoc.Spec())
+		if flattenErr != nil {
+			return nil, fmt.Errorf("could not compose discriminator schema for %s: %w", name, flattenErr)
+		}
+		schema = flattened
+	}
+
 	if sharedAnalysis == nil {
 		sharedAnalysis = newModelAnalysis(specDoc, nil, opts)
 	}
